@@ -502,7 +502,86 @@ async fn generate_handler(State(state): State<AppState>, headers: axum::http::He
 struct OpenAiImageRequest {
     prompt: String,
     model: Option<String>,
-    // Ignore n, size, etc for now to keep it simple
+    size: Option<String>,
+    n: Option<i64>,
+}
+
+impl OpenAiImageRequest {
+    fn image_count(&self) -> Result<usize, &'static str> {
+        match self.n.unwrap_or(1) {
+            n @ 1..=10 => Ok(n as usize),
+            _ => Err("n must be an integer from 1 to 10"),
+        }
+    }
+
+    fn dimensions(&self) -> Result<Option<(u32, u32)>, &'static str> {
+        let size = match self.size.as_deref() {
+            None | Some("auto") => return Ok(None),
+            Some(size) => size,
+        };
+        let invalid = "size must be auto or WIDTHxHEIGHT (16 to 16384 per side, multiples of 16, up to 4194304 pixels)";
+        let (width, height) = size.split_once(['x', 'X']).ok_or(invalid)?;
+        let dimension = |s: &str| {
+            let value = s.parse::<u32>().map_err(|_| invalid)?;
+            if s.starts_with('+') || !(16..=16384).contains(&value) || value % 16 != 0 {
+                return Err(invalid);
+            }
+            Ok(value)
+        };
+        let (width, height) = (dimension(width)?, dimension(height)?);
+        if width * height > 2048 * 2048 {
+            return Err(invalid);
+        }
+        Ok(Some((width, height)))
+    }
+}
+
+fn apply_generation_fields(
+    workflow: &mut serde_json::Value,
+    fields: &[config::WorkflowFieldMap],
+    prompt: &str,
+    size: Option<(u32, u32)>,
+) -> Result<(), &'static str> {
+    let (mut width_set, mut height_set) = (false, false);
+    for field in fields {
+        let value = match (field.exposed_as.as_str(), size) {
+            ("prompt", _) => serde_json::Value::from(prompt),
+            ("width", Some((width, _))) => {
+                width_set = true;
+                width.into()
+            }
+            ("height", Some((_, height))) => {
+                height_set = true;
+                height.into()
+            }
+            _ if field.randomize => rand::random::<u64>().into(),
+            _ => continue,
+        };
+        if field.input_target != config::FieldInputTarget::Text {
+            return Err("Generation fields must use the text input target");
+        }
+        let inputs = workflow
+            .get_mut(&field.original_node_id)
+            .and_then(|node| node.get_mut("inputs"))
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or("Invalid workflow node for generation field")?;
+        if size.is_some() && matches!(field.exposed_as.as_str(), "width" | "height")
+            && !inputs.contains_key(&field.original_field_name)
+        {
+            return Err("Invalid workflow input for size");
+        }
+        inputs.insert(field.original_field_name.clone(), value);
+    }
+    if size.is_some() && !(width_set && height_set) {
+        return Err("This workflow must expose both width and height to use size");
+    }
+    Ok(())
+}
+
+fn invalid_image_request(message: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+        "error": { "message": message, "type": "invalid_request_error" }
+    }))).into_response()
 }
 
 #[derive(serde::Serialize)]
@@ -517,7 +596,11 @@ struct OpenAiImageData {
     url: Option<String>,
 }
 
-async fn openai_generate_handler(State(state): State<AppState>, headers: axum::http::HeaderMap, Json(payload): Json<OpenAiImageRequest>) -> impl IntoResponse {
+async fn openai_generate_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    payload: Result<Json<OpenAiImageRequest>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
     if !state.api_keys.is_empty() {
         let auth_header = headers.get("Authorization").and_then(|h| h.to_str().ok()).unwrap_or("");
         let token = auth_header.replace("Bearer ", "");
@@ -526,12 +609,28 @@ async fn openai_generate_handler(State(state): State<AppState>, headers: axum::h
         }
     }
 
+    let Json(payload) = match payload {
+        Ok(request) => request,
+        Err(e) if e.status() == StatusCode::UNPROCESSABLE_ENTITY => {
+            return invalid_image_request(&e.body_text());
+        }
+        Err(e) => return e.into_response(),
+    };
     tracing::debug!("API OpenAI Request: {}", serde_json::to_string_pretty(&payload).unwrap_or_default());
     let config = state.config.read().await;
     
     if !config.enable_openai_compat {
         return (StatusCode::FORBIDDEN, "OpenAI compat is disabled").into_response();
     }
+
+    let count = match payload.image_count() {
+        Ok(n) => n,
+        Err(e) => return invalid_image_request(e),
+    };
+    let size = match payload.dimensions() {
+        Ok(size) => size,
+        Err(e) => return invalid_image_request(e),
+    };
 
     // Use requested model or fallback to first active workflow
     let mut target_workflow = if let Some(m) = payload.model {
@@ -566,51 +665,37 @@ async fn openai_generate_handler(State(state): State<AppState>, headers: axum::h
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load workflows").into_response(),
     };
 
-    let mut wf_json = match workflows.remove(&target_workflow) {
+    let template = match workflows.remove(&target_workflow) {
         Some(json) => json,
         None => return (StatusCode::BAD_REQUEST, "Workflow JSON not found").into_response(),
     };
 
-    // Apply the text prompt to the field mapped as "prompt" and any requested random seeds
-    for field_map in &wf_config.exposed_fields {
-        let mut final_val = None;
+    let fields = wf_config.exposed_fields.clone();
+    drop(config);
+    drop(workflows);
 
-        if field_map.exposed_as == "prompt" {
-            if field_map.input_target != crate::config::FieldInputTarget::Text {
-                return (StatusCode::BAD_REQUEST, "The prompt field is mapped to an image input, which is not supported by the /v1/images/generations endpoint.").into_response();
-            }
-            final_val = Some(serde_json::Value::String(payload.prompt.clone()));
-        } else if field_map.randomize {
-            let random_seed: u64 = rand::random();
-            final_val = Some(serde_json::Value::Number(random_seed.into()));
+    // Keep the workflow's GPU batch size and sample new random fields for each run.
+    use base64::Engine;
+    let mut data = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut workflow = template.clone();
+        if let Err(e) = apply_generation_fields(&mut workflow, &fields, &payload.prompt, size) {
+            return invalid_image_request(e);
         }
-
-        if let Some(val) = final_val {
-            if let Some(node) = wf_json.get_mut(&field_map.original_node_id) {
-                if let Some(inputs) = node.get_mut("inputs") {
-                    inputs.as_object_mut().unwrap().insert(field_map.original_field_name.clone(), val);
-                }
-            }
-        }
+        let assets = match state.comfy_client.submit_prompt(workflow).await {
+            Ok(assets) => assets,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        };
+        data.push(OpenAiImageData {
+            b64_json: Some(base64::engine::general_purpose::STANDARD.encode(&assets[0].data)),
+            url: None,
+        });
     }
 
-    match state.comfy_client.submit_prompt(wf_json).await {
-        Ok(output_assets) => {
-            use base64::Engine;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&output_assets[0].data);
-            
-            let res = OpenAiImageResponse {
-                created: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-                data: vec![OpenAiImageData {
-                    b64_json: Some(b64),
-                    url: None, // We don't host the image natively yet, so return base64
-                }],
-            };
-
-            (StatusCode::OK, Json(res)).into_response()
-        }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
-    }
+    Json(OpenAiImageResponse {
+        created: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+        data,
+    }).into_response()
 }
 
 async fn openai_edits_handler(
@@ -893,7 +978,7 @@ async fn openapi_spec_handler(State(state): State<AppState>, headers: axum::http
             },
             "/images/generations": {
                 "post": {
-                    "summary": "Create image from prompt",
+                    "summary": "Create images from a prompt",
                     "requestBody": {
                         "required": true,
                         "content": {
@@ -902,7 +987,14 @@ async fn openapi_spec_handler(State(state): State<AppState>, headers: axum::http
                                     "type": "object",
                                     "properties": {
                                         "prompt": { "type": "string" },
-                                        "model": { "type": "string" }
+                                        "model": { "type": "string" },
+                                        "size": {
+                                            "type": "string",
+                                            "default": "auto",
+                                            "example": "1024x768",
+                                            "description": "Use auto for workflow dimensions or WIDTHxHEIGHT with exposed width and height. Both sides must be multiples of 16 from 16 to 16384, up to 4194304 pixels in total."
+                                        },
+                                        "n": { "type": "integer", "minimum": 1, "maximum": 10, "default": 1 }
                                     },
                                     "required": ["prompt"]
                                 }
@@ -910,7 +1002,8 @@ async fn openapi_spec_handler(State(state): State<AppState>, headers: axum::http
                         }
                     },
                     "responses": {
-                        "200": { "description": "Successful image generation" }
+                        "200": { "description": "One data entry with b64_json per generated image" },
+                        "400": { "description": "Invalid request or unsupported workflow dimensions" }
                     }
                 }
             },
@@ -1474,6 +1567,63 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .unwrap();
+}
+
+#[cfg(test)]
+mod image_generation_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn defaults_use_one_image_and_workflow_dimensions() {
+        let request: OpenAiImageRequest = serde_json::from_value(json!({"prompt": "teapot"})).unwrap();
+        assert_eq!(request.image_count(), Ok(1));
+        assert_eq!(request.dimensions(), Ok(None));
+        let auto = OpenAiImageRequest { size: Some("auto".into()), ..request };
+        assert_eq!(auto.dimensions(), Ok(None));
+    }
+
+    #[test]
+    fn validate_image_count_and_dimensions() {
+        let mut request: OpenAiImageRequest = serde_json::from_value(json!({
+            "prompt": "teapot", "size": "2560x1440", "n": 10
+        })).unwrap();
+        assert_eq!(request.dimensions(), Ok(Some((2560, 1440))));
+        assert_eq!(request.image_count(), Ok(10));
+        for count in [-1, 0, 11] {
+            request.n = Some(count);
+            assert!(request.image_count().is_err());
+        }
+        for size in ["", "512", "0x512", "512x513", "512x512x2", "4096x4096", "4294967295x16"] {
+            request.size = Some(size.into());
+            assert!(request.dimensions().is_err(), "{size}");
+        }
+    }
+
+    #[test]
+    fn map_only_exposed_dimensions_and_preserve_defaults() {
+        let fields: Vec<config::WorkflowFieldMap> = serde_json::from_value(json!([
+            {"original_node_id": "a", "original_field_name": "text", "exposed_as": "prompt"},
+            {"original_node_id": "a", "original_field_name": "w", "exposed_as": "width"},
+            {"original_node_id": "b", "original_field_name": "h", "exposed_as": "height"}
+        ])).unwrap();
+        let mut workflow = json!({
+            "a": {"inputs": {"text": "", "w": 512}},
+            "b": {"inputs": {"h": 512, "batch_size": 1}},
+            "c": {"inputs": {"width": 64, "height": 64}}
+        });
+        apply_generation_fields(&mut workflow, &fields, "teapot", None).unwrap();
+        assert_eq!(workflow["a"]["inputs"], json!({"text": "teapot", "w": 512}));
+        assert_eq!(workflow["b"]["inputs"]["h"], 512);
+
+        let size = Some((768, 1024));
+        apply_generation_fields(&mut workflow, &fields, "tea", size).unwrap();
+        assert_eq!(workflow["a"]["inputs"], json!({"text": "tea", "w": 768}));
+        assert_eq!(workflow["b"]["inputs"], json!({"h": 1024, "batch_size": 1}));
+        assert_eq!(workflow["c"]["inputs"], json!({"width": 64, "height": 64}));
+        assert!(apply_generation_fields(&mut workflow, &fields[..2], "", size).is_err());
+        assert!(apply_generation_fields(&mut json!({}), &fields, "", size).is_err());
+    }
 }
 
 #[cfg(test)]

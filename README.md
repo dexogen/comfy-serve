@@ -72,8 +72,19 @@ To expose a ComfyUI workflow via the API:
 You can use standard OpenAI client libraries to interface with `comfy-serve` by pointing the base URL to your `comfy-serve` instance.
 
 - **`GET /v1/models`**: Returns all active workflows as available models.
-- **`POST /v1/images/generations`**: Acts as a drop-in replacement for DALL-E generation. Maps the requested `prompt` JSON string to whichever node you exposed as `prompt`.
+- **`POST /v1/images/generations`**: Maps `prompt` to the field you exposed as `prompt`. Accepts optional `size` and `n` parameters.
 - **`POST /v1/images/edits`**: Acts as a drop-in replacement for DALL-E editing. Accepts `multipart/form-data` uploads, mapping the `prompt` string to the `prompt` node, and the `image` file binary to the `image` node. When the target workflow is configured with `image_inputs`, all `image` / `image[]` parts are forwarded as reference images instead (respecting `max_images`).
+
+#### Image size and count
+
+To request two landscape images, send this JSON to `POST /v1/images/generations`:
+
+```json
+{"model":"my-workflow","prompt":"A blue teapot on a windowsill","size":"1024x768","n":2}
+```
+
+- In the dashboard, expose the workflow's dimension inputs as `width` and `height` with the `text` target. Comfy-Serve passes them as integers. Omit `size` or use `"auto"` to keep the workflow dimensions. An explicit size requires both mappings. Each side must be a multiple of 16 between 16 and 16384 pixels, with at most 4,194,304 pixels per image.
+- `n` defaults to 1 and accepts integers from 1 to 10. Comfy-Serve runs the workflow sequentially and returns the first output of each run in `data[i].b64_json`. Keep the workflow batch size at 1 and enable **Randomize (OpenAI)** on the seed for different results.
 
 ## Environment Configuration
 
