@@ -18,6 +18,13 @@ pub enum FieldInputTarget {
     ImageUrl,
     ComfyUpload,
     AudioUpload,
+    VideoUpload,
+}
+
+impl FieldInputTarget {
+    pub fn is_upload(&self) -> bool {
+        matches!(self, Self::ComfyUpload | Self::AudioUpload | Self::VideoUpload)
+    }
 }
 
 impl Default for FieldInputTarget {

@@ -479,6 +479,7 @@ function WorkspaceEditor({ wf, wfJson, config, setConfig }: any) {
                     <option value="image_url">Image (URL Node)</option>
                     <option value="comfy_upload">Image (Upload to ComfyUI)</option>
                     <option value="audio_upload">Audio (Upload to ComfyUI)</option>
+                    <option value="video_upload">MP4 Video (Upload to ComfyUI)</option>
                   </select>
                 </div>
 
@@ -596,6 +597,20 @@ function TestApiView({ config }: { config: any }) {
   const [showApiKey, setShowApiKey] = useState(false);
   const [showSnippets, setShowSnippets] = useState(true);
   const [copied, setCopied] = useState(false);
+  const [reading, setReading] = useState(0);
+
+  useEffect(() => () => {
+    if (resultUrl) URL.revokeObjectURL(resultUrl);
+  }, [resultUrl]);
+
+  const setParameter = (name: string, value: string) => {
+    setParams(previous => {
+      const next = { ...previous };
+      if (value) next[name] = value;
+      else delete next[name];
+      return next;
+    });
+  };
 
   if (!config || !config.workflows) {
     return <div style={{ padding: 20 }}>No config loaded.</div>;
@@ -641,19 +656,18 @@ with open("output.bin", "wb") as f:
 `;
 
   const displayApiKey = testApiKey ? (showApiKey ? testApiKey : "••••••••••••••••") : "";
+  const displayBody = JSON.stringify({ workflow: selectedWf, params }, (_, value) =>
+    typeof value === 'string' && value.startsWith('data:') ? value.split(',', 1)[0] + ',…' : value, 4);
   const authHeaderCurlDisplay = displayApiKey ? ` \\\n  -H "Authorization: Bearer ${displayApiKey}"` : "";
   const curlReqDisplay = `curl -X POST http://127.0.0.1:3000/api/generate \\
   -H "Content-Type: application/json"${authHeaderCurlDisplay} \\
-  -d '${escapedCurlBody}'`;
+  -d '${displayBody.replace(/'/g, "'\\''")}'`;
 
   const authHeaderPythonDisplay = displayApiKey ? `, "Authorization": f"Bearer {api_key}"` : "";
   const pythonReqDisplay = `import requests
 
 url = "http://127.0.0.1:3000/api/generate"
-data = '''${JSON.stringify({
-    workflow: selectedWf,
-    params: params
-}, null, 4)}'''
+data = '''${displayBody}'''
 ${displayApiKey ? `\napi_key = "${displayApiKey}"` : ""}
 response = requests.post(url, data=data, headers={"Content-Type": "application/json"${authHeaderPythonDisplay}})
 
@@ -763,7 +777,7 @@ with open("output.bin", "wb") as f:
           <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
             <h3 style={{ marginBottom: 15 }}>Parameters</h3>
             {wfConfig.exposed_fields.map((field: any, idx: number) => (
-              <div key={idx} className="form-group" style={{ marginBottom: 15, padding: 15, backgroundColor: '#15151e', borderRadius: 6, border: '1px solid var(--border-color)' }}>
+              <div key={`${selectedWf}-${idx}`} className="form-group" style={{ marginBottom: 15, padding: 15, backgroundColor: '#15151e', borderRadius: 6, border: '1px solid var(--border-color)' }}>
                 <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                   <span>{field.exposed_as} {field.required && <span style={{ color: 'var(--danger)' }}>*</span>}</span>
                 </label>
@@ -772,15 +786,29 @@ with open("output.bin", "wb") as f:
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                       <input 
                         type="file" 
-                        accept={field.input_target === 'audio_upload' ? 'audio/*' : 'image/*'}
+                        accept={field.input_target === 'video_upload' ? 'video/mp4' : field.input_target === 'audio_upload' ? 'audio/*' : 'image/*'}
                         onChange={e => {
                           const file = e.target.files?.[0];
                           if (file) {
+                            const input = e.currentTarget;
+                            if (file.size > 100 * 1024 * 1024) {
+                              input.value = '';
+                              setParameter(field.exposed_as, '');
+                              setResultError('Media file exceeds 100 MiB');
+                              return;
+                            }
                             const reader = new FileReader();
-                            reader.onload = (evt) => {
-                              setParams({ ...params, [field.exposed_as]: evt.target?.result as string });
+                            setReading(n => n + 1);
+                            reader.onloadend = () => setReading(n => n - 1);
+                            reader.onload = () => {
+                              if (input.isConnected && input.files?.[0] === file) {
+                                setParameter(field.exposed_as, reader.result as string);
+                              }
                             };
+                            reader.onerror = () => setResultError('Could not read the file');
                             reader.readAsDataURL(file);
+                          } else {
+                            setParameter(field.exposed_as, '');
                           }
                         }}
                         style={{ fontSize: 13 }}
@@ -790,8 +818,8 @@ with open("output.bin", "wb") as f:
                     <input 
                       type="text" 
                       value={params[field.exposed_as] || ''} 
-                      onChange={e => setParams({ ...params, [field.exposed_as]: e.target.value })}
-                      placeholder={field.input_target === 'audio_upload' ? "Or enter audio URL / manual Base64..." : "Or enter image URL / manual Base64..."}
+                      onChange={e => setParameter(field.exposed_as, e.target.value)}
+                      placeholder="Or enter a media URL or Base64 string"
                       style={{ width: '100%' }}
                   />
                   </div>
@@ -799,7 +827,7 @@ with open("output.bin", "wb") as f:
                   <input 
                     type="text" 
                     value={params[field.exposed_as] || ''} 
-                    onChange={e => setParams({ ...params, [field.exposed_as]: e.target.value })}
+                    onChange={e => setParameter(field.exposed_as, e.target.value)}
                     placeholder={field.is_value_map ? `Mapped Values: ${field.map_keys}` : "Value"}
                     style={{ width: '100%', marginTop: 8 }}
                   />
@@ -808,7 +836,7 @@ with open("output.bin", "wb") as f:
             ))}
             <button 
               onClick={handleRun} 
-              disabled={isGenerating}
+              disabled={isGenerating || reading > 0}
               className={isGenerating ? "secondary-btn" : "accent-btn"}
               style={{ 
                 padding: '15px', 
@@ -817,7 +845,7 @@ with open("output.bin", "wb") as f:
                 cursor: isGenerating ? 'not-allowed' : 'pointer',
               }}
             >
-              {isGenerating ? 'Generating...' : '🚀 Run Generation'}
+              {reading ? 'Reading files...' : isGenerating ? 'Generating...' : '🚀 Run Generation'}
             </button>
           </div>
         ) : (
@@ -833,7 +861,9 @@ with open("output.bin", "wb") as f:
         )}
         {resultUrl && (() => {
           const is_audio = resultContentType.startsWith('audio/');
+          const is_video = resultContentType.startsWith('video/mp4');
           const get_ext = () => {
+            if (is_video) return 'mp4';
             if (resultContentType.includes('audio/wav')) return 'wav';
             if (resultContentType.includes('audio/mpeg')) return 'mp3';
             if (resultContentType.includes('audio/flac')) return 'flac';
@@ -846,13 +876,15 @@ with open("output.bin", "wb") as f:
           const ext = get_ext();
           return (
             <div style={{ marginBottom: 20, textAlign: 'center' }}>
-              {is_audio ? (
+              {is_video ? (
+                <video controls playsInline src={resultUrl} style={{ maxWidth: '100%', maxHeight: '400px' }} />
+              ) : is_audio ? (
                 <audio controls style={{ width: '100%', maxWidth: '500px' }} src={resultUrl} />
               ) : (
                 <img src={resultUrl} style={{ maxWidth: '100%', maxHeight: '400px', borderRadius: 8, border: '1px solid var(--border-color)', boxShadow: '0 4px 12px rgba(0,0,0,0.5)' }} alt="Generated Result" />
               )}
               <div style={{ marginTop: 10 }}>
-                <a href={resultUrl} download={`result.${ext}`} style={{ color: 'var(--accent)', fontSize: 14 }}>{is_audio ? 'Download Audio' : 'Download Image'}</a>
+                <a href={resultUrl} download={`result.${ext}`} style={{ color: 'var(--accent)', fontSize: 14 }}>{is_video ? 'Download MP4' : is_audio ? 'Download Audio' : 'Download Image'}</a>
               </div>
             </div>
           );

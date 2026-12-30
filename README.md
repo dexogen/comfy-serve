@@ -58,7 +58,7 @@ If npm is not found and the dist folder is missing or outdated, the build stops 
 ### Adding Workflows
 
 To expose a ComfyUI workflow via the API:
-1. In ComfyUI, ensure you are using a `SaveImageWebsocket` or standard `SaveImage` node (or `SaveAudio`/`SaveAudioAdvanced`/`SaveAudioMP3`/`SaveAudioOpus` for audio workflows) for your final output.
+1. In ComfyUI, use `SaveImageWebsocket` or `SaveImage` for images, `SaveAudio`/`SaveAudioAdvanced`/`SaveAudioMP3`/`SaveAudioOpus` for audio, or one `SaveVideo` node set to MP4 for video.
 2. Click **Save (API Format)** in ComfyUI to export the workflow JSON.
 3. Place the JSON file into the `active-workflows/` directory in the `comfy-serve` root folder.
 4. Refresh the Comfy-Serve dashboard to see and map the new workflow!
@@ -66,12 +66,15 @@ To expose a ComfyUI workflow via the API:
 ## API Endpoints
 
 - `GET /api/models` - Lists active configured workflows and their required parameters, including a `supports_images` flag for workflows that accept reference images via `image_inputs`.
-- `POST /api/generate` - The main custom generation endpoint. Supports both image and audio workflows; the response `Content-Type` is set dynamically based on the output type. Workflows configured with `image_inputs` also accept an optional `params.images` array (each entry a URL or Base64 string, optionally a `data:` URI); the images are uploaded to ComfyUI and injected as `LoadImage` nodes. Sending `images` to a workflow without `image_inputs` returns `400`.
+- `POST /api/generate` returns the generated image, audio or MP4 with its media type. Workflows configured with `image_inputs` accept an optional `params.images` array of URLs or Base64 strings. Sending `images` to a workflow without `image_inputs` returns `400`.
+
+For MP4 inputs, map `LoadVideo.file` to a parameter with `input_target = "video_upload"`. Send a URL, a Base64 string or a data URI. Each file can be up to 100 MiB and the JSON request can be up to 140 MiB. For video workflows, omit unused optional upload parameters. The server removes their loaders and links. Supply numbered references in order without gaps. Use `--cleanup-input` to remove uploaded files.
+
 ### OpenAI Compatible API
 
 You can use standard OpenAI client libraries to interface with `comfy-serve` by pointing the base URL to your `comfy-serve` instance.
 
-- **`GET /v1/models`**: Returns all active workflows as available models.
+- **`GET /v1/models`** lists active workflows except `SaveVideo` workflows. Use `/api/models` and `/api/generate` for video.
 - **`POST /v1/images/generations`**: Maps `prompt` to the field you exposed as `prompt`. Accepts optional `size` and `n` parameters.
 - **`POST /v1/images/edits`**: Acts as a drop-in replacement for DALL-E editing. Accepts `multipart/form-data` uploads, mapping the `prompt` string to the `prompt` node, and the `image` file binary to the `image` node. When the target workflow is configured with `image_inputs`, all `image` / `image[]` parts are forwarded as reference images instead (respecting `max_images`).
 
@@ -138,7 +141,7 @@ original_node_id = "3"
 original_field_name = "text"
 exposed_as = "prompt"
 required = true
-input_target = "text" # Options: text, image_base64, image_url, comfy_upload, audio_upload
+input_target = "text" # Options: text, image_base64, image_url, comfy_upload, audio_upload, video_upload
 randomize = false # Set true to inject a random seed when hitting the OpenAI endpoint
 is_value_map = false
 map_keys = ""

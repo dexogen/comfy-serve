@@ -25,7 +25,7 @@ pub struct WsMessage {
     pub data: serde_json::Value,
 }
 
-/// Represents an output asset (image or audio) retrieved from ComfyUI.
+/// Represents an output asset retrieved from ComfyUI.
 #[derive(Debug, Clone)]
 pub struct OutputAsset {
     pub data: Vec<u8>,
@@ -47,8 +47,16 @@ pub fn derive_content_type(filename: &str) -> (String, String) {
         "mp3"  => ("audio/mpeg".to_string(), "mp3".to_string()),
         "flac" => ("audio/flac".to_string(), "flac".to_string()),
         "opus" => ("audio/opus".to_string(), "opus".to_string()),
+        "ogg"  => ("audio/ogg".to_string(), "ogg".to_string()),
+        "mp4"  => ("video/mp4".to_string(), "mp4".to_string()),
         _      => ("application/octet-stream".to_string(), "bin".to_string()),
     }
+}
+
+pub fn video_output(workflow: &serde_json::Value) -> Option<&str> {
+    workflow.as_object()?.iter()
+        .find(|(_, node)| node["class_type"] == "SaveVideo")
+        .map(|(id, _)| id.as_str())
 }
 
 /// True if `prompt_id` is in the `queue_running` list of a ComfyUI `/queue` response.
@@ -121,13 +129,14 @@ impl ComfyClient {
     pub async fn submit_prompt(&self, mut prompt_json: serde_json::Value) -> Result<Vec<OutputAsset>, String> {
         let client_id = Uuid::new_v4().to_string();
         
+        let video_node = video_output(&prompt_json).map(str::to_owned);
         // Find all Save nodes and prevent caching
         let mut ws_image_nodes = std::collections::HashSet::new();
         if let Some(obj) = prompt_json.as_object_mut() {
             for (node_id, node) in obj {
                 if let Some(class_type) = node.get("class_type").and_then(|c| c.as_str()) {
                     let is_ws_save = class_type == "SaveImageWebsocket";
-                    let is_disk_save = class_type.starts_with("SaveImage") || class_type.starts_with("SaveAudio");
+                    let is_disk_save = class_type.starts_with("SaveImage") || class_type.starts_with("SaveAudio") || class_type == "SaveVideo";
                     
                     if is_ws_save || (is_disk_save && self.cleanup_dir.is_some()) {
                         if is_ws_save {
@@ -153,6 +162,12 @@ impl ComfyClient {
             tracing::debug!("ComfyUI Request: [Workflow logging disabled]");
         }
 
+        // Subscribe first so a cached workflow or a fast failure cannot finish before we connect.
+        let ws_url = self.base_url.replace("http://", "ws://").replace("https://", "wss://");
+        let ws_url = format!("{}/ws?clientId={}", ws_url, client_id);
+        let (ws_stream, _) = connect_async(&ws_url).await.map_err(|e| e.to_string())?;
+        let (_, mut read) = ws_stream.split();
+
         // Submit prompt
         let res = self.http.post(format!("{}/prompt", self.base_url))
             .json(&prompt_req)
@@ -160,12 +175,18 @@ impl ComfyClient {
             .await
             .map_err(|e| e.to_string())?;
 
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.json::<serde_json::Value>().await.unwrap_or_default();
+            return Err(format!("ComfyUI rejected prompt ({}): {}", status,
+                body["error"]["message"].as_str().unwrap_or("invalid workflow")));
+        }
         let prompt_res: ComfyPromptResponse = res.json().await.map_err(|e| e.to_string())?;
 
         tracing::debug!("ComfyUI Response: {}", serde_json::to_string_pretty(&prompt_res).unwrap_or_else(|_| "Invalid JSON".to_string()));
         
         if let Some(errs) = prompt_res.node_errors {
-            if !errs.as_object().unwrap().is_empty() {
+            if !errs.as_object().is_some_and(|errors| errors.is_empty()) {
                 return Err(format!("ComfyUI Node Errors: {:?}", errs));
             }
         }
@@ -178,13 +199,6 @@ impl ComfyClient {
             armed: true,
         };
 
-        // Connect WS to wait for completion
-        let ws_url = self.base_url.replace("http://", "ws://").replace("https://", "wss://");
-        let ws_url = format!("{}/ws?clientId={}", ws_url, client_id);
-
-        let (ws_stream, _) = connect_async(&ws_url).await.map_err(|e| e.to_string())?;
-        let (_, mut read) = ws_stream.split();
-
         let mut output_assets: Vec<OutputAsset> = Vec::new();
         let mut current_node = String::new();
 
@@ -194,9 +208,13 @@ impl ComfyClient {
                 Message::Text(text) => {
                     if let Ok(ws_msg) = serde_json::from_str::<WsMessage>(&text) {
                         tracing::debug!("WS Text: {}", text);
-                        if ws_msg.r#type == "execution_error" {
+                        if matches!(ws_msg.r#type.as_str(), "execution_error" | "execution_interrupted") {
                             let data = &ws_msg.data;
                             if data.get("prompt_id").and_then(|id| id.as_str()) == Some(&prompt_id) {
+                                cancel_guard.armed = false;
+                                if ws_msg.r#type == "execution_interrupted" {
+                                    return Err("ComfyUI execution interrupted".to_string());
+                                }
                                 let node = data.get("node_type").and_then(|n| n.as_str()).unwrap_or("unknown");
                                 let msg = data.get("exception_message").and_then(|m| m.as_str()).unwrap_or("unknown error").trim();
                                 return Err(format!("ComfyUI execution error in {}: {}", node, msg));
@@ -215,6 +233,7 @@ impl ComfyClient {
                                 };
 
                                 if is_null_node {
+                                    cancel_guard.armed = false;
                                     tracing::debug!("Execution done (node is null)");
                                     break; // Execution done
                                 }
@@ -228,7 +247,7 @@ impl ComfyClient {
                 }
                 Message::Binary(bin) => {
                     tracing::debug!("WS Binary message received, len: {}, current_node: {}", bin.len(), current_node);
-                    if ws_image_nodes.contains(&current_node) {
+                    if video_node.is_none() && ws_image_nodes.contains(&current_node) {
                         let bin_vec = bin.to_vec();
                         if bin_vec.len() > 8 {
                             // The first 8 bytes are type/meta, rest is image data
@@ -246,72 +265,47 @@ impl ComfyClient {
             }
         }
 
-        cancel_guard.armed = false;
+        if cancel_guard.armed {
+            return Err("ComfyUI disconnected before completion".into());
+        }
 
-        // Fetch history for standard SaveImage / SaveAudio nodes
+        // SaveVideo uses the same history key as SaveImage. Ignore all preview nodes.
         let history_url = format!("{}/history/{}", self.base_url, prompt_id);
-        if let Ok(res) = self.http.get(&history_url).send().await {
-            if let Ok(history_json) = res.json::<serde_json::Value>().await {
-                if let Some(history) = history_json.get(&prompt_id) {
-                    if let Some(outputs) = history.get("outputs") {
-                        if let Some(outputs_obj) = outputs.as_object() {
-                            for (_node_id, node_output) in outputs_obj {
-                                // Check for images in history
-                                if let Some(images) = node_output.get("images") {
-                                    if let Some(images_array) = images.as_array() {
-                                        for image_info in images_array {
-                                            if let Some(filename) = image_info["filename"].as_str() {
-                                                let subfolder = image_info["subfolder"].as_str().unwrap_or("");
-                                                let folder_type = image_info["type"].as_str().unwrap_or("output");
-                                                
-                                                let (content_type, extension) = derive_content_type(filename);
-                                                let view_url = format!("{}/view?filename={}&subfolder={}&type={}", 
-                                                    self.base_url, filename, subfolder, folder_type);
-                                                
-                                                if let Ok(res) = self.http.get(&view_url).send().await {
-                                                    if let Ok(bytes) = res.bytes().await {
-                                                        tracing::debug!("Fetched {} from history", filename);
-                                                        output_assets.push(OutputAsset {
-                                                            data: bytes.to_vec(),
-                                                            content_type,
-                                                            extension,
-                                                            filename: Some(filename.to_string()),
-                                                        });
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Check for audio in history (SaveAudio / SaveAudioAdvanced / SaveAudioMP3 / SaveAudioOpus)
-                                if let Some(audio) = node_output.get("audio") {
-                                    if let Some(audio_array) = audio.as_array() {
-                                        for audio_info in audio_array {
-                                            if let Some(filename) = audio_info["filename"].as_str() {
-                                                let subfolder = audio_info["subfolder"].as_str().unwrap_or("");
-                                                let folder_type = audio_info["type"].as_str().unwrap_or("output");
-                                                
-                                                let (content_type, extension) = derive_content_type(filename);
-                                                let view_url = format!("{}/view?filename={}&subfolder={}&type={}", 
-                                                    self.base_url, filename, subfolder, folder_type);
-                                                
-                                                if let Ok(res) = self.http.get(&view_url).send().await {
-                                                    if let Ok(bytes) = res.bytes().await {
-                                                        tracing::debug!("Fetched {} from history", filename);
-                                                        output_assets.push(OutputAsset {
-                                                            data: bytes.to_vec(),
-                                                            content_type,
-                                                            extension,
-                                                            filename: Some(filename.to_string()),
-                                                        });
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+        let history = self.http.get(history_url).send().await;
+        if let Ok(res) = history {
+            let history = res.json::<serde_json::Value>().await.unwrap_or_default();
+            if let Some(outputs) = history[&prompt_id]["outputs"].as_object() {
+                for (id, output) in outputs {
+                    if video_node.as_ref().is_some_and(|node| node != id) {
+                        continue;
+                    }
+                    for key in ["images", "audio"] {
+                        let Some(files) = output[key].as_array() else { continue };
+                        for file in files {
+                            let Some(filename) = file["filename"].as_str() else { continue };
+                            let subfolder = file["subfolder"].as_str().unwrap_or("");
+                            let folder_type = file["type"].as_str().unwrap_or("output");
+                            let (content_type, extension) = derive_content_type(filename);
+                            if video_node.is_some() && (extension != "mp4" || folder_type != "output") {
+                                continue;
                             }
+
+                            let mut url = reqwest::Url::parse(&format!("{}/view", self.base_url))
+                                .map_err(|e| e.to_string())?;
+                            url.query_pairs_mut().extend_pairs([("filename", filename), ("subfolder", subfolder), ("type", folder_type)]);
+                            let response = self.http.get(url)
+                                .send().await.and_then(reqwest::Response::error_for_status);
+                            let Ok(response) = response else { continue };
+                            let Ok(bytes) = response.bytes().await else { continue };
+                            if video_node.is_some() && !crate::is_mp4(&bytes) {
+                                return Err("SaveVideo did not return MP4 video".into());
+                            }
+                            output_assets.push(OutputAsset {
+                                data: bytes.to_vec(),
+                                content_type,
+                                extension,
+                                filename: Some(filename.to_string()),
+                            });
                         }
                     }
                 }
@@ -409,7 +403,8 @@ impl ComfyClient {
             name: String,
         }
 
-        let upload_res: UploadResponse = res.json().await.map_err(|e| e.to_string())?;
+        let upload_res: UploadResponse = res.error_for_status().map_err(|e| e.to_string())?
+            .json().await.map_err(|e| e.to_string())?;
         Ok(upload_res.name)
     }
 }
