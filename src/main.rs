@@ -64,6 +64,14 @@ struct Args {
     #[arg(long)]
     cleanup_input: Option<String>,
 
+    /// Send image workflows to a separate ComfyUI server.
+    #[arg(long, value_parser = parse_image_url)]
+    image_comfyui_url: Option<String>,
+
+    /// Local mount of the image server's input/comfy-serve directory.
+    #[arg(long, requires = "image_comfyui_url", value_parser = parse_upload_dir)]
+    image_cleanup_input: Option<std::path::PathBuf>,
+
     /// Expand binary payloads in debug logs instead of showing [binary/(type)]
     #[arg(long)]
     log_expand_binary: bool,
@@ -82,12 +90,41 @@ struct FrontendAssets;
 #[derive(Clone)]
 struct AppState {
     config: Arc<RwLock<Config>>,
+    image_client: Arc<comfy::ComfyClient>,
     comfy_client: Arc<comfy::ComfyClient>,
     dashboard_token: Arc<RwLock<Option<String>>>,
     password_hash: Arc<RwLock<String>>,
     api_keys: Arc<Vec<String>>,
     temp_images: Arc<RwLock<std::collections::HashMap<String, Vec<u8>>>>,
     log_expand_binary: bool,
+}
+
+fn parse_image_url(value: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(value).map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host()
+        || url.query().is_some() || url.fragment().is_some()
+    {
+        return Err("Expected an HTTP or HTTPS base URL".into());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn parse_upload_dir(value: &str) -> Result<std::path::PathBuf, String> {
+    let dir = std::path::PathBuf::from(value);
+    if !dir.is_dir() {
+        return Err("Expected a mounted upload directory".into());
+    }
+    Ok(dir)
+}
+
+impl AppState {
+    fn client_for(&self, workflow: &serde_json::Value) -> &Arc<comfy::ComfyClient> {
+        if comfy::is_image_workflow(workflow) {
+            &self.image_client
+        } else {
+            &self.comfy_client
+        }
+    }
 }
 
 async fn list_workflows_handler(State(state): State<AppState>, headers: axum::http::HeaderMap) -> impl IntoResponse {
@@ -339,9 +376,9 @@ struct CleanupGuard {
 }
 
 impl CleanupGuard {
-    fn new(state: &AppState) -> Self {
+    fn new(state: &AppState, client: &Arc<comfy::ComfyClient>) -> Self {
         Self {
-            comfy_client: state.comfy_client.clone(),
+            comfy_client: client.clone(),
             temp_images: state.temp_images.clone(),
             files: Vec::new(),
             ids: Vec::new(),
@@ -548,7 +585,8 @@ async fn generate_handler(State(state): State<AppState>, headers: axum::http::He
     if video_workflow && let Err(e) = prepare_video_inputs(&mut wf_json, &wf_config, &mut payload) {
         return (StatusCode::BAD_REQUEST, e).into_response();
     }
-    let mut cleanup = CleanupGuard::new(&state);
+    let client = state.client_for(&wf_json);
+    let mut cleanup = CleanupGuard::new(&state, client);
     let host_header = headers.get("host").and_then(|h| h.to_str().ok());
 
     // Required checks and apply mappings
@@ -563,7 +601,7 @@ async fn generate_handler(State(state): State<AppState>, headers: axum::http::He
                 let Some(source) = val.as_str() else {
                     return (StatusCode::BAD_REQUEST, format!("Expected a URL or Base64 string for {}", field_map.exposed_as)).into_response();
                 };
-                match process_image_input(source, &field_map.input_target, &state.comfy_client, &state.temp_images, host_header, video_workflow).await {
+                match process_image_input(source, &field_map.input_target, client, &state.temp_images, host_header, video_workflow).await {
                     Ok((processed_str, temp_id)) => {
                         if field_map.input_target.is_upload() {
                             cleanup.files.push(processed_str.clone());
@@ -615,10 +653,10 @@ async fn generate_handler(State(state): State<AppState>, headers: axum::http::He
             serde_json::Value::String(s) => vec![s.clone()],
             _ => return (StatusCode::BAD_REQUEST, "`images` must be an array of URLs/Base64 strings").into_response(),
         };
-        match upload_reference_images(&sources, img_cfg, &state.comfy_client, &state.temp_images).await {
+        match upload_reference_images(&sources, img_cfg, client, &state.temp_images).await {
             Ok(names) => {
                 if let Err(e) = inject_reference_images(&mut wf_json, img_cfg, &names) {
-                    state.comfy_client.cleanup_files(&names).await;
+                    client.cleanup_files(&names).await;
                     return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
                 }
                 cleanup.files.extend(names);
@@ -630,7 +668,7 @@ async fn generate_handler(State(state): State<AppState>, headers: axum::http::He
     }
 
     // Submit to ComfyUI
-    let res = match state.comfy_client.submit_prompt(wf_json).await {
+    let res = match client.submit_prompt(wf_json).await {
         Ok(output_assets) => {
             let first = output_assets.into_iter().next().unwrap();
             Response::builder()
@@ -825,6 +863,7 @@ async fn openai_generate_handler(
         None => return invalid_image_request("Image workflow not found"),
     };
 
+    let client = state.client_for(&template);
     let fields = wf_config.exposed_fields.clone();
     drop(config);
     drop(workflows);
@@ -837,7 +876,7 @@ async fn openai_generate_handler(
         if let Err(e) = apply_generation_fields(&mut workflow, &fields, &payload.prompt, size) {
             return invalid_image_request(e);
         }
-        let assets = match state.comfy_client.submit_prompt(workflow).await {
+        let assets = match client.submit_prompt(workflow).await {
             Ok(assets) => assets,
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         };
@@ -953,7 +992,8 @@ async fn openai_edits_handler(
     };
     
     let host_header = headers.get("host").and_then(|h| h.to_str().ok());
-    let mut cleanup = CleanupGuard::new(&state);
+    let client = state.client_for(&wf_json);
+    let mut cleanup = CleanupGuard::new(&state, client);
 
     if let Some(img_cfg) = &wf_config.image_inputs {
         let mut names = Vec::new();
@@ -966,16 +1006,16 @@ async fn openai_edits_handler(
             if !looks_like_image(bytes) {
                 return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": {"message": format!("image #{} is not a supported image (PNG, JPEG, WebP, GIF or BMP)", i + 1), "type": "invalid_request_error"}}))).into_response();
             }
-            match process_raw_image_bytes(bytes.clone(), &crate::config::FieldInputTarget::ComfyUpload, &state.comfy_client, &state.temp_images, host_header).await {
+            match process_raw_image_bytes(bytes.clone(), &crate::config::FieldInputTarget::ComfyUpload, client, &state.temp_images, host_header).await {
                 Ok((name, _)) => names.push(name),
                 Err(e) => {
-                    state.comfy_client.cleanup_files(&names).await;
+                    client.cleanup_files(&names).await;
                     return (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to process image: {}", e)).into_response();
                 }
             }
         }
         if let Err(e) = inject_reference_images(&mut wf_json, img_cfg, &names) {
-            state.comfy_client.cleanup_files(&names).await;
+            client.cleanup_files(&names).await;
             return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
         }
         cleanup.files.extend(names);
@@ -987,7 +1027,7 @@ async fn openai_edits_handler(
         if field_map.exposed_as == "prompt" {
             final_val = Some(serde_json::Value::String(prompt.clone()));
         } else if field_map.exposed_as == "image" && wf_config.image_inputs.is_none() {
-            match process_raw_image_bytes(image_bytes.clone(), &field_map.input_target, &state.comfy_client, &state.temp_images, host_header).await {
+            match process_raw_image_bytes(image_bytes.clone(), &field_map.input_target, client, &state.temp_images, host_header).await {
                 Ok((res_val, cleanup_id)) => {
                     if field_map.input_target.is_upload() {
                         cleanup.files.push(res_val.clone());
@@ -1013,7 +1053,7 @@ async fn openai_edits_handler(
         }
     }
 
-    let submit_result = state.comfy_client.submit_prompt(wf_json).await;
+    let submit_result = client.submit_prompt(wf_json).await;
 
     // Uploaded files and temp images are removed by `cleanup` on drop
     match submit_result {
@@ -1622,6 +1662,10 @@ async fn main() {
     };
 
     let comfy_client = Arc::new(comfy::ComfyClient::new(comfy_client_url, log_workflow, cleanup_dir, cleanup_input_dir));
+    let image_client = match args.image_comfyui_url {
+        Some(url) => Arc::new(comfy::ComfyClient::for_images(url, log_workflow, args.image_cleanup_input)),
+        None => comfy_client.clone(),
+    };
     
     let hash = std::env::var("DASHBOARD_PASSWORD_HASH").unwrap_or_default().trim().to_string();
     
@@ -1635,6 +1679,7 @@ async fn main() {
     let state = AppState {
         config: Arc::new(RwLock::new(config)),
         comfy_client,
+        image_client,
         dashboard_token: Arc::new(RwLock::new(None)),
         password_hash: Arc::new(RwLock::new(hash)),
         api_keys: Arc::new(api_keys),
@@ -1790,6 +1835,16 @@ mod video_tests {
 mod image_generation_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn image_server_options() {
+        let options = Args::try_parse_from(["app", "--image-comfyui-url", "http://localhost:8188/",
+            "--image-cleanup-input", "."]).unwrap();
+        assert_eq!(options.image_comfyui_url.as_deref(), Some("http://localhost:8188"));
+        assert!(Args::try_parse_from(["app", "--image-cleanup-input", "."]).is_err());
+        assert!(Args::try_parse_from(["app", "--image-comfyui-url", "file:///tmp"]).is_err());
+        assert!(Args::try_parse_from(["app"]).unwrap().image_comfyui_url.is_none());
+    }
 
     #[test]
     fn defaults_use_one_image_and_workflow_dimensions() {

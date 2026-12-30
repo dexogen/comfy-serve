@@ -59,6 +59,12 @@ pub fn video_output(workflow: &serde_json::Value) -> Option<&str> {
         .map(|(id, _)| id.as_str())
 }
 
+pub fn is_image_workflow(workflow: &serde_json::Value) -> bool {
+    video_output(workflow).is_none() && workflow.as_object().is_some_and(|nodes| {
+        nodes.values().any(|node| node["class_type"].as_str().is_some_and(|s| s.starts_with("SaveImage")))
+    })
+}
+
 /// True if `prompt_id` is in the `queue_running` list of a ComfyUI `/queue` response.
 fn is_running(queue: &serde_json::Value, prompt_id: &str) -> bool {
     queue
@@ -107,7 +113,10 @@ impl Drop for CancelOnDrop {
     }
 }
 
+const IMAGE_SUBFOLDER: &str = "comfy-serve";
+
 pub struct ComfyClient {
+    upload_subfolder: Option<&'static str>,
     base_url: String,
     http: Client,
     log_workflow: bool,
@@ -120,10 +129,19 @@ impl ComfyClient {
         Self {
             base_url,
             http: Client::new(),
+            upload_subfolder: None,
             log_workflow,
             cleanup_dir,
             cleanup_input_dir,
         }
+    }
+
+    pub fn for_images(url: String, log: bool, input: Option<std::path::PathBuf>) -> Self {
+        let mut client = Self::new(url, log, None, input);
+        if client.cleanup_input_dir.is_some() {
+            client.upload_subfolder = Some(IMAGE_SUBFOLDER);
+        }
+        client
     }
 
     pub async fn submit_prompt(&self, mut prompt_json: serde_json::Value) -> Result<Vec<OutputAsset>, String> {
@@ -373,8 +391,22 @@ impl ComfyClient {
         if let Some(dir) = &self.cleanup_input_dir {
             let dir = dir.clone();
             let filenames = filenames.to_vec();
+            let subfolder = self.upload_subfolder;
             tokio::task::spawn_blocking(move || {
-                Self::walk_and_cleanup(&dir, &filenames);
+                if let Some(folder) = subfolder {
+                    for path in filenames {
+                        if let Some((parent, name)) = path.split_once('/')
+                            && parent == folder && name.starts_with("comfy_serve_temp_")
+                            && !name.contains(['/', '\\'])
+                            && let Err(e) = std::fs::remove_file(dir.join(name))
+                            && e.kind() != std::io::ErrorKind::NotFound
+                        {
+                            tracing::warn!("Failed to remove temporary image upload: {}", e);
+                        }
+                    }
+                } else {
+                    Self::walk_and_cleanup(&dir, &filenames);
+                }
             });
         }
     }
@@ -391,6 +423,10 @@ impl ComfyClient {
         let form = reqwest::multipart::Form::new()
             .part("image", part)
             .text("overwrite", "true");
+        let form = match self.upload_subfolder {
+            Some(folder) => form.text("subfolder", folder),
+            None => form,
+        };
 
         let res = self.http.post(&url)
             .multipart(form)
@@ -401,10 +437,18 @@ impl ComfyClient {
         #[derive(Deserialize)]
         struct UploadResponse {
             name: String,
+            #[serde(default)]
+            subfolder: String,
         }
 
         let upload_res: UploadResponse = res.error_for_status().map_err(|e| e.to_string())?
             .json().await.map_err(|e| e.to_string())?;
+        if let Some(folder) = self.upload_subfolder {
+            if upload_res.name != filename || upload_res.subfolder != folder {
+                return Err("Unexpected ComfyUI upload path".into());
+            }
+            return Ok(format!("{folder}/{filename}"));
+        }
         Ok(upload_res.name)
     }
 }
@@ -431,6 +475,18 @@ pub fn get_workflows() -> Result<HashMap<String, serde_json::Value>, String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn image_routing_respects_video_outputs() {
+        use serde_json::json;
+        for kind in ["SaveImage", "SaveImageWebsocket"] {
+            let mut workflow = json!({"1":{"class_type":kind}});
+            assert!(super::is_image_workflow(&workflow));
+            workflow["2"] = json!({"class_type":"SaveVideo"});
+            assert!(!super::is_image_workflow(&workflow));
+        }
+        assert!(!super::is_image_workflow(&json!({"1":{"class_type":"SaveAudio"}})));
+    }
+
+    #[test]
     fn test_is_running() {
         let q = serde_json::json!({
             "queue_running": [[0, "abc", {}, {}, []]],
@@ -450,6 +506,33 @@ mod tests {
         path.push(format!("comfy_serve_test_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn image_cleanup_only_removes_scoped_uploads() {
+        let root = setup_test_dir();
+        let client = ComfyClient::for_images("http://localhost:8188".into(), false, Some(root.clone()));
+        let target = root.join("comfy_serve_temp_1.png");
+        let nested = root.join("child/comfy_serve_temp_1.png");
+        let other = root.join("comfy_serve_temp_2.png");
+        let original = root.join("original.png");
+        fs::create_dir(root.join("child")).unwrap();
+        for path in [&target, &other, &nested, &original] {
+            fs::write(path, "data").unwrap();
+        }
+        client.cleanup_files(&[
+            "comfy-serve/comfy_serve_temp_1.png".into(),
+            "another/comfy_serve_temp_2.png".into(),
+            "comfy-serve/child/comfy_serve_temp_1.png".into(),
+            "comfy-serve/original.png".into(),
+        ]).await;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while target.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(other.exists() && nested.exists() && original.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
